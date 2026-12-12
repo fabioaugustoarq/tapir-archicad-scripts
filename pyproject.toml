@@ -1,0 +1,12 @@
+[project]
+name = "tapir-archicad-scripts"
+version = "1.0.0"
+description = "Automação Archicad via Tapir Add-On, scripts customizados e MCP"
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.12.0",
+    "ezdxf>=1.4.0",
+    "numpy>=2.0.0",
+    "requests>=2.32.0",
+    "truststore>=0.10.0",
+]

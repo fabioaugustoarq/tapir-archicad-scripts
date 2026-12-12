@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Dados e binários baixados
+dwgs/
+dxfs/
+tools/libredwg/
+*.dwg
+*.dxf
+*.exe
+*.zip
+
+# Logs e temporários
+*.log
+.DS_Store
+Thumbs.db
