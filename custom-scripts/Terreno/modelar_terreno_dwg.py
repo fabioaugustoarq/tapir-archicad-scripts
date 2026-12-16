@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -108,12 +109,14 @@ def convert_dwg_to_dxf(dwg_path: Path, oda_custom_path: Path | None = None) -> t
         if dxfs:
             return dxfs[0], f"ODA File Converter ({oda.name})"
 
-    # 2. Tenta LibreDWG (dwg2dxf.exe)
+    # 2. Tenta LibreDWG (dwg2dxf.exe) usando cópia ASCII (evita erro com acentos no caminho)
     ldwg = find_libredwg()
     if ldwg is not None:
-        dxf_out = out_dir / (dwg_path.stem + ".dxf")
-        cmd = [str(ldwg), "-o", str(dxf_out), str(dwg_path)]
-        subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        in_ascii = in_dir / "input_dwg.dwg"
+        shutil.copy2(dwg_path, in_ascii)
+        dxf_out = out_dir / "output_dxf.dxf"
+        cmd = [str(ldwg), "-y", "-o", str(dxf_out), str(in_ascii)]
+        subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if dxf_out.is_file() and dxf_out.stat().st_size > 100:
             return dxf_out, "LibreDWG (dwg2dxf)"
 
@@ -141,14 +144,88 @@ class Category:
     color: str
     z_offset: float = 0.0
     visible: bool = True
+    include_in_mesh: bool = True
 
 
 DEFAULT_CATEGORIES: list[Category] = [
-    Category(name="Terreno Principal", color="#2ec4b6", z_offset=0.00, visible=True),
-    Category(name="Calçada", color="#ff9f1c", z_offset=-0.50, visible=True),
-    Category(name="Rua / Via", color="#4cc9f0", z_offset=-0.65, visible=True),
-    Category(name="Talude / Outros", color="#c77dff", z_offset=0.00, visible=True),
+    Category(name="Terreno Principal", color="#2ec4b6", z_offset=0.00, visible=True, include_in_mesh=True),
+    Category(name="Via Pav. c/ Meio-Fio", color="#3b82f6", z_offset=0.15, visible=True, include_in_mesh=True),
+    Category(name="Via Pav. s/ Meio-Fio", color="#ef4444", z_offset=0.04, visible=True, include_in_mesh=True),
+    Category(name="Via N.Pav. c/ Meio-Fio", color="#10b981", z_offset=0.15, visible=True, include_in_mesh=True),
+    Category(name="Via N.Pav. s/ Meio-Fio", color="#f59e0b", z_offset=0.02, visible=True, include_in_mesh=True),
+    Category(name="Calçada", color="#ff9f1c", z_offset=0.22, visible=True, include_in_mesh=True),
+    Category(name="Rua / Via", color="#4cc9f0", z_offset=0.08, visible=True, include_in_mesh=True),
+    Category(name="Lago / Água", color="#06b6d4", z_offset=0.00, visible=True, include_in_mesh=True),
+    Category(name="Praça", color="#a855f7", z_offset=0.10, visible=True, include_in_mesh=True),
+    Category(name="Divisa / Lote", color="#facc15", z_offset=0.00, visible=True, include_in_mesh=False),
+    Category(name="Vegetação", color="#22c55e", z_offset=0.00, visible=True, include_in_mesh=False),
+    Category(name="Edificações", color="#94a3b8", z_offset=0.00, visible=True, include_in_mesh=False),
+    Category(name="Talude / Outros", color="#c77dff", z_offset=0.00, visible=True, include_in_mesh=True),
 ]
+
+
+def _normalize_layer_key(name: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", name or "")
+    ascii_str = "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+    for ch in ("_", "-", "/", "."):
+        ascii_str = ascii_str.replace(ch, " ")
+    return " ".join(ascii_str.split())
+
+
+def classify_layer_name(layer: str) -> str:
+    """Identifica a categoria semântica a partir do nome do layer do DWG/DXF."""
+    key = _normalize_layer_key(layer)
+    tokens = set(key.split())
+
+    if any(tok in key for tok in ("calcada", "passeio", "pedestre", "sidewalk")):
+        return "Calçada"
+
+    is_road = bool(
+        tokens & {"via", "vias", "rua", "ruas", "av", "rod", "est", "road", "street", "lane"}
+        or any(
+            tok in key
+            for tok in (
+                "avenida", "alameda", "travessa", "estrada", "rodovia", "logradouro",
+                "leito", "meio fio", "meiofio", "sarjeta", "guia", "pista", "asfalto",
+                "paviment", "acostamento", "rotatoria", "retorno", "circulacao",
+                "caminho", "trilha", "acesso", "highway", "driveway", "viario", "sistema viario",
+            )
+        )
+    )
+    if is_road:
+        is_unpaved = any(tok in key for tok in ("npav", "nao pav", "sem pav", "terra", "cascalho"))
+        is_paved = (not is_unpaved) and any(tok in key for tok in ("pav", "asfalto", "bloquete", "intertravado", "paralelepipedo"))
+        has_curb = any(tok in key for tok in ("cmeio", "com meio", "c meio"))
+        no_curb = any(tok in key for tok in ("smeio", "sem meio", "s meio"))
+
+        if is_unpaved:
+            if has_curb:
+                return "Via N.Pav. c/ Meio-Fio"
+            if no_curb:
+                return "Via N.Pav. s/ Meio-Fio"
+            return "Via N.Pav. s/ Meio-Fio"
+        if is_paved:
+            if has_curb:
+                return "Via Pav. c/ Meio-Fio"
+            if no_curb:
+                return "Via Pav. s/ Meio-Fio"
+            return "Via Pav. c/ Meio-Fio"
+        return "Rua / Via"
+
+    if any(tok in key for tok in ("lago", "lagoa", "agua", "dagua", "hidro", "rio", "corrego")):
+        return "Lago / Água"
+    if any(tok in key for tok in ("praca", "jardim")):
+        return "Praça"
+    if any(tok in key for tok in ("edif", "casa", "construcao", "galpao")):
+        return "Edificações"
+    if any(tok in key for tok in ("divisa", "lote", "perimetro", "limite")):
+        return "Divisa / Lote"
+    if any(tok in key for tok in ("veget", "arvore", "arvores", "mata", "arbusto", "palmeira", "coqueiro")):
+        return "Vegetação"
+    if any(tok in key for tok in ("talude", "plato", "aterro", "corte")):
+        return "Talude / Outros"
+    # Curva de nível / topografia / padrão
+    return "Terreno Principal"
 
 
 @dataclass
@@ -156,11 +233,22 @@ class TopoCurve:
     cid: int
     layer: str
     entity_type: str
-    points: list[Pt3]          # Em metros, coordenadas originais do DXF
+    points: list[Pt3]          # Em metros, coordenadas ativas (podem estar recortadas)
     closed: bool = False
     visible: bool = True
     category: str = "Terreno Principal"
     clipped_out: bool = False  # True quando excluída pela área de recorte
+    full_points: list[Pt3] = field(default_factory=list)
+    segments: list[list[Pt3]] | None = None  # Sub-segmentos após recorte geométrico
+
+    def __post_init__(self) -> None:
+        if not self.full_points:
+            self.full_points = list(self.points)
+
+    def active_segments(self) -> list[list[Pt3]]:
+        if self.segments is not None:
+            return self.segments
+        return [self.points] if self.points else []
 
     @property
     def z_mean(self) -> float:
@@ -254,7 +342,31 @@ def _dedup_pts3(pts: list[Pt3], eps: float = 1e-5) -> list[Pt3]:
     return out
 
 
-def load_curves_from_dxf(dxf_path: Path, scale_to_m: float | None = None) -> tuple[list[TopoCurve], str, float]:
+def _parse_elevation_text(raw: str) -> float | None:
+    """Extrai um valor numérico de cota de um texto CAD (ex: '123.45', 'COTA 12,50')."""
+    import re
+    cleaned = raw.strip().replace(",", ".")
+    # Remove códigos de formatação MTEXT comuns (\P, {\...;}, etc.)
+    cleaned = re.sub(r"\\[A-Za-z][^;]*;", " ", cleaned)
+    cleaned = cleaned.replace("{", " ").replace("}", " ").replace("\\P", " ")
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
+    if not m:
+        return None
+    try:
+        val = float(m.group(0))
+        if math.isfinite(val) and -1000.0 <= val <= 10000.0:
+            return val
+    except ValueError:
+        return None
+    return None
+
+
+def load_curves_from_dxf(
+    dxf_path: Path,
+    scale_to_m: float | None = None,
+    include_text_points: bool = False,
+    only_active_layers: bool = False,
+) -> tuple[list[TopoCurve], str, float]:
     """Lê curvas de nível e entidades 2D/3D de um arquivo DXF.
 
     Retorna (lista_de_curvas, unidade_detectada, escala_aplicada).
@@ -268,10 +380,14 @@ def load_curves_from_dxf(dxf_path: Path, scale_to_m: float | None = None) -> tup
     doc = ezdxf.readfile(str(dxf_path))
     detected_unit = detect_dxf_unit(doc)
     scale = scale_to_m if scale_to_m is not None else UNIT_SCALES[detected_unit]
+    active_layers: set[str] | None = None
+    if only_active_layers:
+        active_layers = {l.dxf.name for l in doc.layers if l.is_on() and not l.is_frozen()}
 
     msp = doc.modelspace()
     curves: list[TopoCurve] = []
     cid_counter = 0
+    text_elevs_by_layer: dict[str, list[tuple[float, float, float]]] = {}
 
     def add_curve(layer: str, etype: str, raw_pts: list[Pt3], closed: bool = False) -> None:
         nonlocal cid_counter
@@ -280,13 +396,15 @@ def load_curves_from_dxf(dxf_path: Path, scale_to_m: float | None = None) -> tup
             return
         if etype != "POINT" and len(pts) < 2:
             return
+        lay = layer or "0"
         curves.append(
             TopoCurve(
                 cid=cid_counter,
-                layer=layer or "0",
+                layer=lay,
                 entity_type=etype,
                 points=pts,
                 closed=closed,
+                category=classify_layer_name(lay),
             )
         )
         cid_counter += 1
@@ -294,8 +412,17 @@ def load_curves_from_dxf(dxf_path: Path, scale_to_m: float | None = None) -> tup
     def process_entity(ent: Any, depth: int = 0) -> None:
         etype = ent.dxftype()
         layer = str(ent.dxf.layer) if ent.dxf.hasattr("layer") else "0"
+        if active_layers is not None and layer not in active_layers:
+            return
 
         if etype == "INSERT" and depth < 3:
+            if classify_layer_name(layer) == "Vegetação":
+                try:
+                    ins = ent.dxf.insert
+                    add_curve(layer, "POINT", [(float(ins.x), float(ins.y), float(ins.z))], closed=False)
+                    return
+                except Exception:
+                    pass
             try:
                 for sub in ent.virtual_entities():
                     process_entity(sub, depth + 1)
@@ -385,8 +512,63 @@ def load_curves_from_dxf(dxf_path: Path, scale_to_m: float | None = None) -> tup
             loc = ent.dxf.location
             add_curve(layer, etype, [(float(loc.x), float(loc.y), float(loc.z))], closed=False)
 
+        elif etype == "ELLIPSE":
+            try:
+                pts = [(float(v.x), float(v.y), float(v.z)) for v in ent.flattening(0.25 / max(scale, 1e-6))]
+                add_curve(layer, etype, pts, closed=bool(ent.closed))
+            except Exception:
+                pass
+
+        elif etype == "3DFACE":
+            pts = []
+            for attr in ("vtx0", "vtx1", "vtx2", "vtx3"):
+                if ent.dxf.hasattr(attr):
+                    v = getattr(ent.dxf, attr)
+                    pts.append((float(v.x), float(v.y), float(v.z)))
+            if len(pts) >= 3:
+                pts.append(pts[0])
+                add_curve(layer, etype, pts, closed=True)
+
+        elif etype in ("TEXT", "MTEXT"):
+            try:
+                raw_txt = ent.plain_text() if etype == "MTEXT" else str(ent.dxf.text)
+                z_val = _parse_elevation_text(raw_txt)
+                if z_val is not None:
+                    ins = ent.dxf.insert
+                    tx_m = float(ins.x) * scale
+                    ty_m = float(ins.y) * scale
+                    text_elevs_by_layer.setdefault(layer or "0", []).append((tx_m, ty_m, z_val))
+                    if include_text_points:
+                        # z_val já costuma estar em metros no texto da cota
+                        add_curve(
+                            f"{layer} [COTA TXT]",
+                            etype,
+                            [(float(ins.x), float(ins.y), z_val / max(scale, 1e-9))],
+                            closed=False,
+                        )
+            except Exception:
+                pass
+
     for entity in msp:
         process_entity(entity)
+
+    # Associa cotas numéricas de TEXT/MTEXT às curvas de nível com Z=0 no mesmo layer
+    for cv in curves:
+        if cv.category == "Terreno Principal" and abs(cv.z_min) < 1e-4 and abs(cv.z_max) < 1e-4:
+            candidates = text_elevs_by_layer.get(cv.layer)
+            if not candidates:
+                continue
+            best_z: float | None = None
+            best_d2 = float("inf")
+            for tx, ty, tz in candidates:
+                for px, py, _ in cv.points:
+                    d2 = (px - tx) ** 2 + (py - ty) ** 2
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_z = tz
+            if best_z is not None:
+                cv.points = [(p[0], p[1], best_z) for p in cv.points]
+                cv.full_points = list(cv.points)
 
     return curves, detected_unit, scale
 
@@ -534,12 +716,193 @@ def _rdp_3d(points: list[Pt3], tol_m: float = 0.05) -> list[Pt3]:
     return [points[i] for i, k in enumerate(keep) if k]
 
 
+def _clip_segment_rect_3d(
+    p1: Pt3, p2: Pt3, rx0: float, ry0: float, rx1: float, ry1: float
+) -> tuple[Pt3, Pt3] | None:
+    """Recorte Liang-Barsky de segmento 2D com interpolação linear de Z."""
+    dx = p2[0] - p1[0]
+    dy = p2[1] - p1[1]
+    dz = p2[2] - p1[2]
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, p1[0] - rx0),
+        (dx, rx1 - p1[0]),
+        (-dy, p1[1] - ry0),
+        (dy, ry1 - p1[1]),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    q1 = (p1[0] + t0 * dx, p1[1] + t0 * dy, p1[2] + t0 * dz)
+    q2 = (p1[0] + t1 * dx, p1[1] + t1 * dy, p1[2] + t1 * dz)
+    return q1, q2
+
+
+def clip_polyline_to_rect(
+    pts: list[Pt3], rx0: float, ry0: float, rx1: float, ry1: float
+) -> list[list[Pt3]]:
+    """Recorta uma polilinha/ponto 3D ao retângulo [rx0..rx1, ry0..ry1]."""
+    if not pts:
+        return []
+    if len(pts) == 1:
+        p = pts[0]
+        return [[p]] if (rx0 <= p[0] <= rx1 and ry0 <= p[1] <= ry1) else []
+
+    out: list[list[Pt3]] = []
+    cur: list[Pt3] = []
+    for i in range(len(pts) - 1):
+        clipped = _clip_segment_rect_3d(pts[i], pts[i + 1], rx0, ry0, rx1, ry1)
+        if clipped is None:
+            if len(cur) >= 2:
+                out.append(cur)
+            cur = []
+            continue
+        a, b = clipped
+        if not cur:
+            cur = [a, b]
+        else:
+            last = cur[-1]
+            if math.hypot(a[0] - last[0], a[1] - last[1]) < 1e-5:
+                cur.append(b)
+            else:
+                if len(cur) >= 2:
+                    out.append(cur)
+                cur = [a, b]
+    if len(cur) >= 2:
+        out.append(cur)
+    return out
+
+
+def concave_hull_and_filter_tris(
+    points: list[Pt3],
+    tris: list[tuple[int, int, int]],
+    alpha_factor: float = 2.6,
+) -> tuple[list[tuple[int, int, int]], list[Pt2]]:
+    """Remove triângulos externos alongados (alpha-peeling) e extrai contorno côncavo 2D."""
+    if len(tris) < 4:
+        return tris, convex_hull_2d([(p[0], p[1]) for p in points])
+
+    def edge_len(u: int, v: int) -> float:
+        return math.hypot(points[u][0] - points[v][0], points[u][1] - points[v][1])
+
+    edge_tris: dict[tuple[int, int], set[int]] = {}
+    all_lengths: list[float] = []
+    for ti, (a, b, c) in enumerate(tris):
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            if key not in edge_tris:
+                edge_tris[key] = set()
+                all_lengths.append(edge_len(u, v))
+            edge_tris[key].add(ti)
+
+    if not all_lengths:
+        return tris, convex_hull_2d([(p[0], p[1]) for p in points])
+
+    all_lengths.sort()
+    p75 = all_lengths[min(len(all_lengths) - 1, int(0.75 * len(all_lengths)))]
+    threshold = max(p75 * alpha_factor, 1e-4)
+
+    active = [True] * len(tris)
+    active_count = len(tris)
+    queue: list[int] = []
+    in_queue: set[int] = set()
+
+    def is_peelable(ti: int) -> bool:
+        a, b, c = tris[ti]
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            if len(edge_tris[key]) == 1 and edge_len(u, v) > threshold:
+                return True
+        return False
+
+    for ti in range(len(tris)):
+        if is_peelable(ti):
+            queue.append(ti)
+            in_queue.add(ti)
+
+    while queue and active_count > 1:
+        ti = queue.pop()
+        in_queue.discard(ti)
+        if not active[ti] or not is_peelable(ti):
+            continue
+        active[ti] = False
+        active_count -= 1
+        a, b, c = tris[ti]
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_tris[key].discard(ti)
+            if len(edge_tris[key]) == 1:
+                nbr = next(iter(edge_tris[key]))
+                if active[nbr] and nbr not in in_queue and is_peelable(nbr):
+                    queue.append(nbr)
+                    in_queue.add(nbr)
+
+    kept_tris = [tris[i] for i in range(len(tris)) if active[i]]
+    # Extrai arestas de contorno orientadas
+    adj: dict[int, list[int]] = {}
+    for a, b, c in kept_tris:
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            if len(edge_tris.get(key, ())) == 1:
+                adj.setdefault(u, []).append(v)
+
+    # Encadeia loops fechados e escolhe o maior por área
+    best_loop: list[Pt2] = []
+    best_area = 0.0
+    visited_edges: set[tuple[int, int]] = set()
+    for start_u, nexts in adj.items():
+        for start_v in nexts:
+            if (start_u, start_v) in visited_edges:
+                continue
+            loop_idx = [start_u, start_v]
+            visited_edges.add((start_u, start_v))
+            cur = start_v
+            guard = 0
+            while cur != start_u and guard < len(points) + 10:
+                guard += 1
+                cand = [nv for nv in adj.get(cur, []) if (cur, nv) not in visited_edges]
+                if not cand:
+                    break
+                nxt = cand[0]
+                visited_edges.add((cur, nxt))
+                cur = nxt
+                if cur != start_u:
+                    loop_idx.append(cur)
+            if cur == start_u and len(loop_idx) >= 3:
+                poly = [(points[idx][0], points[idx][1]) for idx in loop_idx]
+                area = abs(sum(
+                    poly[i][0] * poly[(i + 1) % len(poly)][1] - poly[(i + 1) % len(poly)][0] * poly[i][1]
+                    for i in range(len(poly))
+                )) * 0.5
+                if area > best_area:
+                    best_area = area
+                    best_loop = poly
+
+    if len(best_loop) < 3:
+        return kept_tris, convex_hull_2d([(p[0], p[1]) for p in points])
+    return kept_tris, best_loop
+
+
 def build_meshes_3d(
     curves: list[TopoCurve],
     categories: dict[str, Category],
     master_z: float,
     center_xy: bool = True,
-    max_tin_pts: int = 1000,
+    max_tin_pts: int = 1500,
+    rdp_tol_m: float = 0.05,
+    hull_mode: str = "concave",  # "convex" | "concave" | "concave_tight"
 ) -> tuple[list[GeneratedMesh3D], tuple[float, float]]:
     """Gera malhas 3D trianguladas (TIN) por categoria visível.
 
@@ -547,13 +910,18 @@ def build_meshes_3d(
     """
     active_curves = [
         c for c in curves
-        if c.visible and not c.clipped_out and categories.get(c.category, Category(c.category, "#2ec4b6")).visible
+        if c.visible
+        and not c.clipped_out
+        and categories.get(c.category, Category(c.category, "#2ec4b6")).visible
+        and categories.get(c.category, Category(c.category, "#2ec4b6")).include_in_mesh
     ]
     if not active_curves:
         return [], (0.0, 0.0)
 
     all_x = [p[0] for c in active_curves for p in c.points]
     all_y = [p[1] for c in active_curves for p in c.points]
+    if not all_x or not all_y:
+        return [], (0.0, 0.0)
     ox = 0.5 * (min(all_x) + max(all_x)) if center_xy else 0.0
     oy = 0.5 * (min(all_y) + max(all_y)) if center_xy else 0.0
 
@@ -561,22 +929,67 @@ def build_meshes_3d(
     for c in active_curves:
         by_cat.setdefault(c.category, []).append(c)
 
+    # Nuvem 3D do terreno principal para interpolar Z de camadas 2D (vias, lagos, praças, calçadas)
+    terrain_ref_pts: list[Pt3] = [
+        p
+        for c in by_cat.get("Terreno Principal", [])
+        for p in c.points
+        if abs(p[2]) > 1e-6
+    ]
+    if len(terrain_ref_pts) > 4000:
+        step = max(1, len(terrain_ref_pts) // 4000)
+        terrain_ref_pts = terrain_ref_pts[::step]
+
+    def _interp_terrain_z(qx: float, qy: float, k: int = 8) -> float:
+        if not terrain_ref_pts:
+            return 0.0
+        dists = sorted(((px - qx) ** 2 + (py - qy) ** 2, pz) for px, py, pz in terrain_ref_pts)
+        top_k = dists[:k]
+        if top_k[0][0] < 1e-6:
+            return top_k[0][1]
+        w_sum = 0.0
+        wz_sum = 0.0
+        for d2, pz in top_k:
+            w = 1.0 / (d2 + 1e-6)
+            w_sum += w
+            wz_sum += w * pz
+        return wz_sum / w_sum
+
     meshes: list[GeneratedMesh3D] = []
     for cat_name, cat_curves in by_cat.items():
         cat = categories.get(cat_name, Category(cat_name, "#2ec4b6"))
         z_shift = -master_z + cat.z_offset
+        is_2d_cat = (
+            cat_name != "Terreno Principal"
+            and bool(terrain_ref_pts)
+            and all(abs(p[2]) < 1e-6 for c in cat_curves for p in c.points)
+        )
 
         raw_pts: list[Pt3] = []
         sublines: list[list[Pt3]] = []
         for c in cat_curves:
-            transformed = [(p[0] - ox, p[1] - oy, p[2] + z_shift) for p in c.points]
-            raw_pts.extend(transformed)
-            simp = _rdp_3d(transformed, tol_m=0.05) if len(transformed) > 2 else transformed
-            sublines.append(simp)
+            for seg in c.active_segments():
+                if is_2d_cat:
+                    transformed = [(p[0] - ox, p[1] - oy, _interp_terrain_z(p[0], p[1]) + z_shift) for p in seg]
+                else:
+                    transformed = [(p[0] - ox, p[1] - oy, p[2] + z_shift) for p in seg]
+                raw_pts.extend(transformed)
+                simp = _rdp_3d(transformed, tol_m=rdp_tol_m) if len(transformed) > 2 else transformed
+                if simp:
+                    sublines.append(simp)
+
+        if not raw_pts:
+            continue
 
         tin_pts = _thin_points_3d(raw_pts, max_points=max_tin_pts)
         tris = delaunay_triangulate_2d(tin_pts)
-        hull = convex_hull_2d([(p[0], p[1]) for p in tin_pts])
+        if hull_mode == "concave":
+            tris, hull = concave_hull_and_filter_tris(tin_pts, tris, alpha_factor=2.8)
+        elif hull_mode == "concave_tight":
+            tris, hull = concave_hull_and_filter_tris(tin_pts, tris, alpha_factor=1.8)
+        else:
+            hull = convex_hull_2d([(p[0], p[1]) for p in tin_pts])
+
         meshes.append(
             GeneratedMesh3D(
                 category=cat_name,
@@ -662,54 +1075,28 @@ def export_dxf_3d(meshes: list[GeneratedMesh3D], path: Path) -> None:
     doc.saveas(str(path))
 
 
-def send_meshes_to_archicad_tapir(meshes: list[GeneratedMesh3D], port: int = 19723) -> dict[str, Any]:
-    """Cria Malhas (Mesh) nativas no Archicad aberto via Tapir CreateMeshes."""
-    meshes_data: list[dict[str, Any]] = []
+def _point_in_poly_2d(x: float, y: float, poly: list[Pt2]) -> bool:
+    """Teste ray-casting ponto-em-polígono 2D."""
+    inside = False
+    n = len(poly)
+    if n < 3:
+        return True
+    j = n - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
 
-    for m in meshes:
-        if len(m.hull_2d) < 3:
-            continue
-        # Atribui a cada vértice do fecho convexo o Z do ponto mais próximo na nuvem
-        outline_coords: list[dict[str, float]] = []
-        for hx, hy in m.hull_2d:
-            nearest = min(m.vertices, key=lambda p: (p[0] - hx) ** 2 + (p[1] - hy) ** 2)
-            outline_coords.append({"x": round(hx, 5), "y": round(hy, 5), "z": round(nearest[2], 5)})
-        outline_coords.append(dict(outline_coords[0]))
 
-        # Sublinhas como pontos cotados isolados (100% livres de cruzamentos no triangulador do Archicad!)
-        # + evita pontos exatamente em cima do contorno externo
-        hull_set = {(round(hx, 3), round(hy, 3)) for hx, hy in m.hull_2d}
-        sublines_payload: list[dict[str, Any]] = []
-        for vx, vy, vz in m.vertices:
-            if (round(vx, 3), round(vy, 3)) in hull_set:
-                continue
-            sublines_payload.append({"coordinates": [{"x": round(vx, 5), "y": round(vy, 5), "z": round(vz, 5)}]})
-
-        min_z = min(p[2] for p in m.vertices)
-        skirt_lvl = max(1.0, abs(min_z) + 1.0) if min_z < 0 else 1.0
-
-        mesh_item: dict[str, Any] = {
-            "id": f"Terreno - {m.category}",
-            "level": 0.0,
-            "skirtType": "SolidBodyWithSkirt",
-            "skirtLevel": round(skirt_lvl, 2),
-            "polygonCoordinates": outline_coords,
-        }
-        if sublines_payload:
-            mesh_item["sublines"] = sublines_payload
-        meshes_data.append(mesh_item)
-
-    if not meshes_data:
-        raise RuntimeError("Nenhuma malha válida (com ao menos 3 pontos) para enviar ao Archicad.")
-
+def _tapir_post(port: int, command: str, params: dict[str, Any] | None = None, timeout: int = 180) -> dict[str, Any]:
     payload = {
         "command": "API.ExecuteAddOnCommand",
         "parameters": {
-            "addOnCommandId": {
-                "commandNamespace": "TapirCommand",
-                "commandName": "CreateMeshes",
-            },
-            "addOnCommandParameters": {"meshesData": meshes_data},
+            "addOnCommandId": {"commandNamespace": "TapirCommand", "commandName": command},
+            "addOnCommandParameters": params or {},
         },
     }
     data = json.dumps(payload).encode("utf-8")
@@ -720,14 +1107,124 @@ def send_meshes_to_archicad_tapir(meshes: list[GeneratedMesh3D], port: int = 197
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             res = json.loads(resp.read().decode("utf-8"))
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Archicad não encontrado na porta {port}: {exc}") from exc
-
     if not res.get("succeeded"):
         raise RuntimeError(f"Erro no Archicad: {res.get('error', res)}")
+    add_on_res = res.get("result", {}).get("addOnCommandResponse", {})
+    if isinstance(add_on_res, dict) and "error" in add_on_res:
+        err = add_on_res["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"Erro em {command}: {msg}")
     return res
+
+
+def _ensure_archicad_layers(port: int, layer_names: list[str]) -> dict[str, int]:
+    """Garante que os layers existam no Archicad e retorna mapa nome -> attributeIndex."""
+    unique_names = sorted(set(layer_names))
+    if not unique_names:
+        return {}
+    try:
+        _tapir_post(
+            port,
+            "CreateLayers",
+            {"layerDataArray": [{"name": n} for n in unique_names], "overwriteExisting": False},
+            timeout=30,
+        )
+        res = _tapir_post(
+            port,
+            "ResolveNames",
+            {"names": [{"kind": "Layer", "name": n} for n in unique_names]},
+            timeout=30,
+        )
+        out: dict[str, int] = {}
+        for item in res.get("result", {}).get("addOnCommandResponse", {}).get("results", []):
+            if item.get("status") == "found" and item.get("found"):
+                out[item["name"]] = int(item["found"][0]["attributeIndex"])
+        return out
+    except Exception:
+        return {}
+
+
+def send_meshes_to_archicad_tapir(
+    meshes: list[GeneratedMesh3D],
+    port: int = 19723,
+    subline_mode: str = "points",  # "points" | "polylines"
+    skirt_type: str = "SolidBodyWithSkirt",
+    mesh_prefix: str = "Terreno",
+) -> dict[str, Any]:
+    """Cria Malhas (Mesh) nativas no Archicad aberto via Tapir CreateMeshes."""
+    valid_skirts = {"SurfaceOnlyWithoutSkirt", "WithSkirt", "SolidBodyWithSkirt"}
+    if skirt_type not in valid_skirts:
+        skirt_type = "SolidBodyWithSkirt"
+
+    layer_map = _ensure_archicad_layers(port, [f"TOP - {m.category}" for m in meshes])
+    meshes_data: list[dict[str, Any]] = []
+
+    for m in meshes:
+        if len(m.hull_2d) < 3:
+            continue
+        # Atribui a cada vértice do contorno o Z do ponto mais próximo na nuvem
+        outline_coords: list[dict[str, float]] = []
+        for hx, hy in m.hull_2d:
+            nearest = min(m.vertices, key=lambda p: (p[0] - hx) ** 2 + (p[1] - hy) ** 2)
+            outline_coords.append({"x": round(hx, 3), "y": round(hy, 3), "z": round(nearest[2], 3)})
+
+        hull_set = {(round(hx, 3), round(hy, 3)) for hx, hy in m.hull_2d}
+        sublines_payload: list[dict[str, Any]] = []
+
+        if subline_mode == "polylines":
+            # Envia curvas simplificadas como sublinhas contínuas (preserva cristas/vias)
+            for sub in m.sublines:
+                pts_clean = [
+                    p for p in sub
+                    if (round(p[0], 3), round(p[1], 3)) not in hull_set
+                    and _point_in_poly_2d(p[0], p[1], m.hull_2d)
+                ]
+                if len(pts_clean) < 2:
+                    continue
+                sublines_payload.append({
+                    "coordinates": [
+                        {"x": round(px, 3), "y": round(py, 3), "z": round(pz, 3)}
+                        for px, py, pz in pts_clean
+                    ]
+                })
+        else:
+            # Pontos cotados isolados (100% livres de cruzamentos no triangulador do Archicad)
+            for vx, vy, vz in m.vertices:
+                if (round(vx, 3), round(vy, 3)) in hull_set:
+                    continue
+                sublines_payload.append({"coordinates": [{"x": round(vx, 3), "y": round(vy, 3), "z": round(vz, 3)}]})
+
+        min_z = min(p[2] for p in m.vertices)
+        skirt_lvl = round(min_z - 5.0, 2)
+        prefix = mesh_prefix.strip() or "Terreno"
+
+        mesh_item: dict[str, Any] = {
+            "id": f"{prefix} - {m.category}",
+            "level": 0.0,
+            "skirtType": skirt_type,
+            "skirtLevel": skirt_lvl,
+            "ridges": "AllSmooth",
+            "showLines": False,
+            "polygonCoordinates": outline_coords,
+        }
+        layer_idx = layer_map.get(f"TOP - {m.category}")
+        if layer_idx:
+            mesh_item["layerIndex"] = layer_idx
+        if sublines_payload:
+            mesh_item["sublines"] = sublines_payload
+        meshes_data.append(mesh_item)
+
+    if not meshes_data:
+        raise RuntimeError("Nenhuma malha válida (com ao menos 3 pontos) para enviar ao Archicad.")
+
+    last_res: dict[str, Any] = {}
+    for i in range(0, len(meshes_data), 5):
+        last_res = _tapir_post(port, "CreateMeshes", {"meshesData": meshes_data[i:i+5]}, timeout=180)
+    return last_res
 
 
 def discover_archicad_port() -> int | None:
@@ -748,6 +1245,39 @@ def discover_archicad_port() -> int | None:
     return None
 
 
+def _hypsometric_color(t: float) -> str:
+    """Mapeia t in [0, 1] para gradiente hipsométrico (azul -> ciano -> verde -> amarelo -> vermelho)."""
+    t = max(0.0, min(1.0, t))
+    stops = [
+        (0.00, (43, 108, 176)),   # Azul
+        (0.25, (49, 151, 149)),   # Ciano
+        (0.50, (72, 187, 120)),   # Verde
+        (0.75, (236, 201, 75)),   # Amarelo
+        (1.00, (229, 62, 62)),    # Vermelho
+    ]
+    for i in range(len(stops) - 1):
+        t0, c0 = stops[i]
+        t1, c1 = stops[i + 1]
+        if t <= t1:
+            u = (t - t0) / max(t1 - t0, 1e-9)
+            r = int(c0[0] + u * (c1[0] - c0[0]))
+            g = int(c0[1] + u * (c1[1] - c0[1]))
+            b = int(c0[2] + u * (c1[2] - c0[2]))
+            return f"#{r:02x}{g:02x}{b:02x}"
+    return "#e53e3e"
+
+
+def _shade_hex_color(hex_col: str, factor: float) -> str:
+    """Aplica fator de iluminação (0.2..1.3) a uma cor #RRGGBB."""
+    h = hex_col.lstrip("#")
+    if len(h) != 6:
+        return "#374151"
+    r = max(0, min(255, int(int(h[0:2], 16) * factor)))
+    g = max(0, min(255, int(int(h[2:4], 16) * factor)))
+    b = max(0, min(255, int(int(h[4:6], 16) * factor)))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
 # ---------------------------------------------------------------------------
 # Interface Gráfica Interativa (Tkinter)
 # ---------------------------------------------------------------------------
@@ -765,7 +1295,10 @@ class TopoModelerApp(tk.Tk):
         self.oda_custom_path: Path | None = None
         self.curves: list[TopoCurve] = []
         self.selected_cids: set[int] = set()
-        self.categories: dict[str, Category] = {c.name: Category(c.name, c.color, c.z_offset, c.visible) for c in DEFAULT_CATEGORIES}
+        self.categories: dict[str, Category] = {
+            c.name: Category(c.name, c.color, c.z_offset, c.visible, c.include_in_mesh)
+            for c in DEFAULT_CATEGORIES
+        }
         self.master_cid: int | None = None
         self.master_z: float = 0.0
         self.crop_rect: tuple[float, float, float, float] | None = None  # (x0, y0, x1, y1) em mundo
@@ -778,8 +1311,10 @@ class TopoModelerApp(tk.Tk):
         self._pan_x = 0.0
         self._pan_y = 0.0
         self._drag_origin: tuple[int, int] | None = None
+        self._drag_moved = False
         self._rubber_rect_id: int | None = None
         self._world_bounds: tuple[float, float, float, float] = (0.0, 0.0, 100.0, 100.0)
+        self._color_by_z_2d = tk.BooleanVar(value=False)
 
         # Estado do Canvas 3D
         self._yaw = math.radians(-38.0)
@@ -789,16 +1324,26 @@ class TopoModelerApp(tk.Tk):
         self._drag_3d: tuple[int, int] | None = None
         self._show_tin_3d = tk.BooleanVar(value=True)
         self._show_curves_3d = tk.BooleanVar(value=True)
+        self._color_by_z_3d = tk.BooleanVar(value=True)
 
         # Controles de UI
         self.var_unit = tk.StringVar(value="Metros (m)")
+        self.var_include_text = tk.BooleanVar(value=False)
+        self.var_only_active_layers = tk.BooleanVar(value=True)
+        self.var_layer_filter = tk.StringVar(value="")
         self.var_assign_cat = tk.StringVar(value="Terreno Principal")
         self.var_master_info = tk.StringVar(value="Curva Mestre: não definida (Z ref = 0,00 m)")
         self.var_center_xy = tk.BooleanVar(value=True)
+        self.var_max_tin_pts = tk.IntVar(value=1500)
+        self.var_hull_mode = tk.StringVar(value="Côncavo (Auto)")
+        self.var_subline_mode = tk.StringVar(value="Pontos cotados (seguro)")
+        self.var_skirt_type = tk.StringVar(value="SolidBodyWithSkirt")
         self.var_status = tk.StringVar(value="Passo 1: Clique em 'Abrir DWG / DXF' para carregar o levantamento topográfico.")
 
         self._style_ui()
         self._build_ui()
+        self.bind("<Delete>", lambda _e: self.hide_selected_curves())
+        self.bind("<Escape>", lambda _e: self._clear_selection())
 
     def _style_ui(self) -> None:
         style = ttk.Style(self)
@@ -815,12 +1360,29 @@ class TopoModelerApp(tk.Tk):
         top.pack(fill=tk.X)
 
         ttk.Button(top, text="1. Abrir DWG / DXF...", style="Accent.TButton", command=self.open_file).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(top, text="Guia ODA (DWG → DXF)", command=self.show_oda_help).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Button(top, text="Salvar Sessão", command=self.save_session).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="Abrir Sessão", command=self.load_session).pack(side=tk.LEFT, padx=(2, 6))
+        ttk.Button(top, text="Como Preparar DWG", command=self.show_dwg_prep_help).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="Guia ODA", command=self.show_oda_help).pack(side=tk.LEFT, padx=(2, 8))
 
-        ttk.Label(top, text="Unidade do arquivo:").pack(side=tk.LEFT)
-        cb_unit = ttk.Combobox(top, textvariable=self.var_unit, values=list(UNIT_SCALES.keys()), state="readonly", width=16)
+        ttk.Label(top, text="Unidade:").pack(side=tk.LEFT)
+        cb_unit = ttk.Combobox(top, textvariable=self.var_unit, values=list(UNIT_SCALES.keys()), state="readonly", width=15)
         cb_unit.pack(side=tk.LEFT, padx=(4, 6))
         cb_unit.bind("<<ComboboxSelected>>", lambda _e: self._reload_with_unit())
+
+        ttk.Checkbutton(
+            top,
+            text="Ler cotas TXT",
+            variable=self.var_include_text,
+            command=self._reload_with_unit,
+        ).pack(side=tk.LEFT, padx=(2, 4))
+
+        ttk.Checkbutton(
+            top,
+            text="Apenas layers ativos",
+            variable=self.var_only_active_layers,
+            command=self._reload_with_unit,
+        ).pack(side=tk.LEFT, padx=(2, 4))
 
         ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=8)
 
@@ -847,39 +1409,51 @@ class TopoModelerApp(tk.Tk):
         lf_cat = ttk.LabelFrame(left, text="Categorias e Afastamento Vertical (Passos 4 e 6)", padding=6)
         lf_cat.pack(fill=tk.X, pady=(0, 6))
 
-        self.tree_cat = ttk.Treeview(lf_cat, columns=("cat", "offset", "vis", "count"), show="headings", height=5)
+        self.tree_cat = ttk.Treeview(lf_cat, columns=("cat", "offset", "vis", "mesh", "count"), show="headings", height=6)
         self.tree_cat.heading("cat", text="Categoria")
-        self.tree_cat.heading("offset", text="Offset Z (m)")
-        self.tree_cat.heading("vis", text="Visível")
-        self.tree_cat.heading("count", text="Curvas")
-        self.tree_cat.column("cat", width=155)
-        self.tree_cat.column("offset", width=80, anchor=tk.E)
-        self.tree_cat.column("vis", width=55, anchor=tk.CENTER)
-        self.tree_cat.column("count", width=55, anchor=tk.E)
+        self.tree_cat.heading("offset", text="Offset Z")
+        self.tree_cat.heading("vis", text="Vis.")
+        self.tree_cat.heading("mesh", text="Malha")
+        self.tree_cat.heading("count", text="Qtd")
+        self.tree_cat.column("cat", width=135)
+        self.tree_cat.column("offset", width=65, anchor=tk.E)
+        self.tree_cat.column("vis", width=42, anchor=tk.CENTER)
+        self.tree_cat.column("mesh", width=46, anchor=tk.CENTER)
+        self.tree_cat.column("count", width=48, anchor=tk.E)
         self.tree_cat.pack(fill=tk.X)
         self.tree_cat.bind("<Double-1>", self._on_edit_category_offset)
 
         cat_btns = ttk.Frame(lf_cat)
         cat_btns.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(cat_btns, text="+ Categoria", command=self.add_category).pack(side=tk.LEFT, padx=2)
-        ttk.Button(cat_btns, text="Editar Offset Z", command=self._on_edit_category_offset).pack(side=tk.LEFT, padx=2)
-        ttk.Button(cat_btns, text="Mostrar/Ocultar", command=self.toggle_category_visibility).pack(side=tk.LEFT, padx=2)
+        ttk.Button(cat_btns, text="+ Cat.", command=self.add_category).pack(side=tk.LEFT, padx=2)
+        ttk.Button(cat_btns, text="Offset Z", command=self._on_edit_category_offset).pack(side=tk.LEFT, padx=2)
+        ttk.Button(cat_btns, text="Visível", command=self.toggle_category_visibility).pack(side=tk.LEFT, padx=2)
+        ttk.Button(cat_btns, text="Na Malha", command=self.toggle_category_in_mesh).pack(side=tk.LEFT, padx=2)
+        ttk.Button(cat_btns, text="Auto-Layers", command=self.auto_classify_by_layers).pack(side=tk.LEFT, padx=2)
 
         # Atribuição rápida para curvas selecionadas
         row_assign = ttk.Frame(lf_cat)
         row_assign.pack(fill=tk.X, pady=(6, 0))
-        ttk.Label(row_assign, text="Selecionadas →").pack(side=tk.LEFT)
+        ttk.Label(row_assign, text="Sel. →").pack(side=tk.LEFT)
         self.combo_assign = ttk.Combobox(
-            row_assign, textvariable=self.var_assign_cat, state="readonly", width=18,
+            row_assign, textvariable=self.var_assign_cat, state="readonly", width=15,
             values=list(self.categories.keys()),
         )
-        self.combo_assign.pack(side=tk.LEFT, padx=4)
+        self.combo_assign.pack(side=tk.LEFT, padx=3)
         ttk.Button(row_assign, text="Classificar", command=self.assign_selected_to_category).pack(side=tk.LEFT, padx=2)
-        ttk.Button(row_assign, text="Ocultar Sel.", command=self.hide_selected_curves).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row_assign, text="Definir Z...", command=self.set_selected_z).pack(side=tk.LEFT, padx=2)
+        ttk.Button(row_assign, text="Ocultar", command=self.hide_selected_curves).pack(side=tk.LEFT, padx=2)
 
         # --- Painel Esquerdo: Layers do DWG (Passo 4) ---
         lf_lay = ttk.LabelFrame(left, text="Layers do DWG/DXF (Ocultar / Classificar em lote)", padding=6)
         lf_lay.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+
+        lay_filter_row = ttk.Frame(lf_lay)
+        lay_filter_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(lay_filter_row, text="Filtrar:").pack(side=tk.LEFT)
+        ent_filter = ttk.Entry(lay_filter_row, textvariable=self.var_layer_filter)
+        ent_filter.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 2))
+        self.var_layer_filter.trace_add("write", lambda *_a: self._refresh_layer_tree())
 
         self.tree_lay = ttk.Treeview(lf_lay, columns=("layer", "count", "zrange", "vis"), show="headings", height=6)
         self.tree_lay.heading("layer", text="Layer")
@@ -894,6 +1468,7 @@ class TopoModelerApp(tk.Tk):
         self.tree_lay.configure(yscrollcommand=sy.set)
         self.tree_lay.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sy.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree_lay.bind("<Double-1>", lambda _e: self.toggle_layer_visibility())
 
         lay_btns = ttk.Frame(left)
         lay_btns.pack(fill=tk.X, pady=(0, 6))
@@ -922,6 +1497,43 @@ class TopoModelerApp(tk.Tk):
             variable=self.var_center_xy,
         ).pack(anchor=tk.W, pady=(0, 4))
 
+        mesh_opts1 = ttk.Frame(lf_exp)
+        mesh_opts1.pack(fill=tk.X, pady=(0, 3))
+        ttk.Label(mesh_opts1, text="Contorno:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            mesh_opts1,
+            textvariable=self.var_hull_mode,
+            values=["Côncavo (Auto)", "Côncavo (Justo)", "Fecho Convexo"],
+            state="readonly",
+            width=14,
+        ).pack(side=tk.LEFT, padx=(4, 8))
+        ttk.Label(mesh_opts1, text="Máx. pts:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            mesh_opts1,
+            textvariable=self.var_max_tin_pts,
+            values=[600, 1000, 1500, 2500, 4000],
+            state="readonly",
+            width=6,
+        ).pack(side=tk.LEFT, padx=(4, 0))
+
+        mesh_opts2 = ttk.Frame(lf_exp)
+        mesh_opts2.pack(fill=tk.X, pady=(0, 5))
+        ttk.Label(mesh_opts2, text="Tapir:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            mesh_opts2,
+            textvariable=self.var_subline_mode,
+            values=["Pontos cotados (seguro)", "Curvas + pontos (fiel)"],
+            state="readonly",
+            width=20,
+        ).pack(side=tk.LEFT, padx=(4, 6))
+        ttk.Combobox(
+            mesh_opts2,
+            textvariable=self.var_skirt_type,
+            values=["SolidBodyWithSkirt", "SurfaceOnlyWithoutSkirt", "WithSkirt"],
+            state="readonly",
+            width=17,
+        ).pack(side=tk.LEFT)
+
         ttk.Button(
             lf_exp,
             text="Gerar Terreno 3D (TIN) e Visualizar em 3D",
@@ -949,7 +1561,18 @@ class TopoModelerApp(tk.Tk):
         self.notebook.add(tab_3d, text="  Visualização 3D Interativa  ")
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
-        # Canvas 2D
+        # Barra de controles 2D + Canvas 2D
+        bar_2d = ttk.Frame(tab_2d, padding=(6, 4))
+        bar_2d.pack(fill=tk.X)
+        ttk.Checkbutton(
+            bar_2d,
+            text="Colorir por Cota Z (Hipsometria)",
+            variable=self._color_by_z_2d,
+            command=self._draw_2d,
+        ).pack(side=tk.LEFT, padx=4)
+        self.lbl_stats_2d = ttk.Label(bar_2d, text="", foreground="#475569")
+        self.lbl_stats_2d.pack(side=tk.RIGHT, padx=6)
+
         self.canvas_2d = tk.Canvas(tab_2d, bg="#15181e", highlightthickness=0)
         self.canvas_2d.pack(fill=tk.BOTH, expand=True)
         self.canvas_2d.bind("<Configure>", lambda _e: self._draw_2d())
@@ -962,7 +1585,7 @@ class TopoModelerApp(tk.Tk):
 
         ttk.Label(
             tab_2d,
-            text="Dica: Scroll = Zoom | Botão Direito = Mover | Modo 'Selecionar': clique ou Ctrl+clique nas curvas | Modo 'Área de Recorte': arraste um retângulo.",
+            text="Dica: Scroll = Zoom | Botão Direito = Mover | Selecionar: clique, Ctrl+clique ou arraste caixa | Del = Ocultar | Esc = Limpar seleção.",
             foreground="#555555",
             padding=(4, 2),
         ).pack(anchor=tk.W)
@@ -972,6 +1595,7 @@ class TopoModelerApp(tk.Tk):
         bar_3d.pack(fill=tk.X)
         ttk.Checkbutton(bar_3d, text="Mostrar Malha 3D (TIN)", variable=self._show_tin_3d, command=self._draw_3d).pack(side=tk.LEFT, padx=4)
         ttk.Checkbutton(bar_3d, text="Mostrar Curvas 3D", variable=self._show_curves_3d, command=self._draw_3d).pack(side=tk.LEFT, padx=4)
+        ttk.Checkbutton(bar_3d, text="Colorir por Cota Z", variable=self._color_by_z_3d, command=self._draw_3d).pack(side=tk.LEFT, padx=4)
         ttk.Label(bar_3d, text="Exagero Z:").pack(side=tk.LEFT, padx=(12, 4))
         ttk.Scale(bar_3d, from_=0.5, to=5.0, variable=self._z_exag, length=120, command=lambda _v: self._draw_3d()).pack(side=tk.LEFT)
         ttk.Button(bar_3d, text="Resetar Câmera 3D", command=self._reset_view_3d).pack(side=tk.RIGHT, padx=4)
@@ -998,6 +1622,26 @@ class TopoModelerApp(tk.Tk):
     # -----------------------------------------------------------------------
     # Passo 1: Abertura e Conversão DWG/DXF
     # -----------------------------------------------------------------------
+
+    def show_dwg_prep_help(self) -> None:
+        msg = (
+            "Como preparar o arquivo DWG / DXF antes de importar:\n\n"
+            "Separe cada elemento em um layer cujo nome contenha uma destas palavras:\n\n"
+            "• Curva de nível  (palavras: curva, nivel, cota, topo)\n"
+            "  Polilinhas com a cota no Z, OU em Z=0 com o número da cota\n"
+            "  escrito ao lado (TEXT/MTEXT) no mesmo layer.\n\n"
+            "• Rua  (palavras: rua, via, leito, meio-fio, pista, avenida)\n"
+            "  As duas linhas do leito (meio-fio).\n\n"
+            "• Calçada  (palavras: calcada, passeio)\n"
+            "  A linha interna da calçada.\n\n"
+            "• Divisa  (palavras: divisa, lote, perimetro, limite)\n"
+            "  As divisas dos lotes (exibidas como referência; fora da malha por padrão).\n\n"
+            "• Vegetação  (palavras: vegetacao, arvore, mata, arbusto)\n"
+            "  O símbolo de cada árvore (círculo, polilinha ou bloco).\n\n"
+            "• Unidade do desenho: mm, cm ou m (detectada pelo $INSUNITS ou\n"
+            "  ajustável manualmente no seletor 'Unidade:' no topo)."
+        )
+        messagebox.showinfo("Como Preparar o Arquivo DWG / DXF", msg)
 
     def show_oda_help(self) -> None:
         oda = find_oda_converter()
@@ -1040,7 +1684,12 @@ class TopoModelerApp(tk.Tk):
             if src.suffix.lower() == ".dwg":
                 dxf_to_load, conv_name = convert_dwg_to_dxf(src, self.oda_custom_path)
                 conv_note = f" (convertido via {conv_name})"
-            curves, unit_name, _scale = load_curves_from_dxf(dxf_to_load, None)
+            curves, unit_name, _scale = load_curves_from_dxf(
+                dxf_to_load,
+                None,
+                include_text_points=bool(self.var_include_text.get()),
+                only_active_layers=bool(self.var_only_active_layers.get()),
+            )
             return dxf_to_load, curves, unit_name, conv_note
 
         def done(res, err):
@@ -1075,7 +1724,12 @@ class TopoModelerApp(tk.Tk):
             return
         scale = UNIT_SCALES[self.var_unit.get()]
         try:
-            curves, _, _ = load_curves_from_dxf(self.loaded_dxf, scale_to_m=scale)
+            curves, _, _ = load_curves_from_dxf(
+                self.loaded_dxf,
+                scale_to_m=scale,
+                include_text_points=bool(self.var_include_text.get()),
+                only_active_layers=bool(self.var_only_active_layers.get()),
+            )
             self.curves = curves
             self.selected_cids.clear()
             self.crop_rect = None
@@ -1112,10 +1766,15 @@ class TopoModelerApp(tk.Tk):
         self.crop_rect = (rx0, ry0, rx1, ry1)
         kept = 0
         for c in self.curves:
-            # Mantém a curva se ao menos metade dos pontos estiver dentro da área de recorte
-            inside_cnt = sum(1 for p in c.points if rx0 <= p[0] <= rx1 and ry0 <= p[1] <= ry1)
-            c.clipped_out = inside_cnt == 0
-            if not c.clipped_out:
+            clipped_segs = clip_polyline_to_rect(c.full_points, rx0, ry0, rx1, ry1)
+            if not clipped_segs:
+                c.clipped_out = True
+                c.segments = None
+                c.points = list(c.full_points)
+            else:
+                c.clipped_out = False
+                c.segments = clipped_segs
+                c.points = [p for seg in clipped_segs for p in seg]
                 kept += 1
         self.selected_cids = {cid for cid in self.selected_cids if not self.curves[cid].clipped_out}
         self._compute_world_bounds()
@@ -1123,12 +1782,14 @@ class TopoModelerApp(tk.Tk):
         self._refresh_category_tree()
         self._refresh_layer_tree()
         self._draw_3d()
-        self.var_status.set(f"Recorte aplicado: {kept} curvas mantidas (prancha/carimbo fora da área excluídos).")
+        self.var_status.set(f"Recorte geométrico aplicado: {kept} curvas mantidas e cortadas na borda.")
 
     def reset_crop(self) -> None:
         self.crop_rect = None
         for c in self.curves:
             c.clipped_out = False
+            c.segments = None
+            c.points = list(c.full_points)
         self._compute_world_bounds()
         self._reset_view_2d()
         self._refresh_category_tree()
@@ -1149,17 +1810,26 @@ class TopoModelerApp(tk.Tk):
         for name, cat in self.categories.items():
             self.tree_cat.insert(
                 "", tk.END, iid=name,
-                values=(name, f"{cat.z_offset:+.2f}", "Sim" if cat.visible else "Não", counts.get(name, 0)),
+                values=(
+                    name,
+                    f"{cat.z_offset:+.2f}",
+                    "Sim" if cat.visible else "Não",
+                    "Sim" if cat.include_in_mesh else "Não",
+                    counts.get(name, 0),
+                ),
             )
         self.combo_assign["values"] = list(self.categories.keys())
 
     def _refresh_layer_tree(self) -> None:
         self.tree_lay.delete(*self.tree_lay.get_children())
+        flt = self.var_layer_filter.get().strip().lower()
         by_layer: dict[str, list[TopoCurve]] = {}
         for c in self.curves:
             if not c.clipped_out:
                 by_layer.setdefault(c.layer, []).append(c)
         for layer in sorted(by_layer.keys()):
+            if flt and flt not in layer.lower():
+                continue
             lst = by_layer[layer]
             zmin = min(c.z_min for c in lst)
             zmax = max(c.z_max for c in lst)
@@ -1213,6 +1883,25 @@ class TopoModelerApp(tk.Tk):
         self._draw_2d()
         self._draw_3d()
 
+    def toggle_category_in_mesh(self) -> None:
+        sel = self.tree_cat.selection()
+        if not sel:
+            return
+        for name in sel:
+            self.categories[name].include_in_mesh = not self.categories[name].include_in_mesh
+        self._refresh_category_tree()
+        self.var_status.set("Participação na malha 3D atualizada. Clique em 'Gerar Terreno 3D' para recalcular.")
+
+    def auto_classify_by_layers(self) -> None:
+        if not self.curves:
+            return
+        for cv in self.curves:
+            cv.category = classify_layer_name(cv.layer)
+        self._refresh_category_tree()
+        self._draw_2d()
+        self._draw_3d()
+        self.var_status.set("Curvas reclassificadas automaticamente pelos nomes dos layers.")
+
     def assign_selected_to_category(self) -> None:
         if not self.selected_cids:
             messagebox.showinfo("Nenhuma curva", "Clique em uma ou mais curvas na Planta 2D primeiro.")
@@ -1224,6 +1913,37 @@ class TopoModelerApp(tk.Tk):
         self._draw_2d()
         self._draw_3d()
         self.var_status.set(f"{len(self.selected_cids)} curva(s) classificada(s) em '{cat_name}'.")
+
+    def _clear_selection(self) -> None:
+        if self.selected_cids:
+            self.selected_cids.clear()
+            self._draw_2d()
+            self.var_status.set("Seleção limpa.")
+
+    def set_selected_z(self) -> None:
+        if not self.selected_cids:
+            messagebox.showinfo("Nenhuma curva", "Selecione uma ou mais curvas na Planta 2D primeiro.")
+            return
+        sample = self.curves[next(iter(self.selected_cids))]
+        val = simpledialog.askfloat(
+            "Definir Cota Z",
+            f"Nova cota Z (em metros) para as {len(self.selected_cids)} curva(s) selecionada(s):",
+            initialvalue=round(sample.z_mean, 3),
+            parent=self,
+        )
+        if val is None:
+            return
+        z_new = float(val)
+        for cid in self.selected_cids:
+            cv = self.curves[cid]
+            cv.full_points = [(p[0], p[1], z_new) for p in cv.full_points]
+            cv.points = [(p[0], p[1], z_new) for p in cv.points]
+            if cv.segments is not None:
+                cv.segments = [[(p[0], p[1], z_new) for p in seg] for seg in cv.segments]
+        self._refresh_layer_tree()
+        self._draw_2d()
+        self._draw_3d()
+        self.var_status.set(f"Cota Z={z_new:.2f} m aplicada a {len(self.selected_cids)} curva(s).")
 
     def hide_selected_curves(self) -> None:
         if not self.selected_cids:
@@ -1372,29 +2092,78 @@ class TopoModelerApp(tk.Tk):
         if w < 20 or h < 20:
             return
         if not self.curves:
-            c.create_text(w / 2, h / 2, text="Clique em '1. Abrir DWG / DXF...' para iniciar", fill="#8a93a2", font=("Segoe UI", 12))
+            cx, cy = w / 2, h / 2
+            box_w, box_h = min(640, w - 40), min(340, h - 40)
+            c.create_rectangle(
+                cx - box_w / 2, cy - box_h / 2, cx + box_w / 2, cy + box_h / 2,
+                fill="#1c212b", outline="#334155", width=1.5,
+            )
+            c.create_text(
+                cx, cy - box_h / 2 + 28,
+                text="Clique em '1. Abrir DWG / DXF...' para iniciar",
+                fill="#f8fafc", font=("Segoe UI", 12, "bold"),
+            )
+            guide = (
+                "Como preparar seu DWG (separe cada elemento em um layer com estas palavras):\n\n"
+                "• Curva de nível: polilinhas com cota no Z, ou com o número da cota ao lado no mesmo layer\n"
+                "• Rua: as duas linhas do leito (meio-fio)\n"
+                "• Calçada: a linha interna da calçada\n"
+                "• Divisa: as divisas dos lotes\n"
+                "• Vegetação: o símbolo de cada árvore (círculo, polilinha ou bloco)\n\n"
+                "Unidade: mm, cm ou m (ajuste no seletor 'Unidade:' acima se necessário)."
+            )
+            c.create_text(
+                cx, cy + 16,
+                text=guide,
+                fill="#cbd5e1", font=("Segoe UI", 10), justify=tk.LEFT, width=box_w - 48,
+            )
+            if hasattr(self, "lbl_stats_2d"):
+                self.lbl_stats_2d.config(text="")
             return
 
+        vis_curves: list[TopoCurve] = []
         for curve in self.curves:
             if curve.clipped_out or not curve.visible:
                 continue
             cat = self.categories.get(curve.category)
             if cat and not cat.visible:
                 continue
+            vis_curves.append(curve)
+
+        use_z_col = bool(self._color_by_z_2d.get())
+        z_min_all = min((cv.z_min for cv in vis_curves), default=0.0)
+        z_max_all = max((cv.z_max for cv in vis_curves), default=1.0)
+        z_span = max(z_max_all - z_min_all, 1e-6)
+
+        if hasattr(self, "lbl_stats_2d"):
+            self.lbl_stats_2d.config(
+                text=f"Visíveis: {len(vis_curves)} | Z: {z_min_all:.2f} .. {z_max_all:.2f} m | Sel.: {len(self.selected_cids)}"
+            )
+
+        for curve in vis_curves:
+            cat = self.categories.get(curve.category)
             is_sel = curve.cid in self.selected_cids
             is_master = curve.cid == self.master_cid
-            color = "#ffd166" if is_master else ("#ffffff" if is_sel else (cat.color if cat else "#2ec4b6"))
+            if is_master:
+                color = "#ffd166"
+            elif is_sel:
+                color = "#ffffff"
+            elif use_z_col:
+                color = _hypsometric_color((curve.z_mean - z_min_all) / z_span)
+            else:
+                color = cat.color if cat else "#2ec4b6"
             width = 3.2 if is_master else (2.4 if is_sel else 1.2)
 
-            if len(curve.points) == 1:
-                sx, sy = self._world_to_2d(curve.points[0][0], curve.points[0][1])
-                r = 3.0 if is_sel else 2.0
-                c.create_oval(sx - r, sy - r, sx + r, sy + r, fill=color, outline="")
-            else:
-                flat: list[float] = []
-                for p in curve.points:
-                    flat.extend(self._world_to_2d(p[0], p[1]))
-                c.create_line(*flat, fill=color, width=width)
+            for seg in curve.active_segments():
+                if len(seg) == 1:
+                    sx, sy = self._world_to_2d(seg[0][0], seg[0][1])
+                    r = 3.2 if is_sel else 2.2
+                    c.create_oval(sx - r, sy - r, sx + r, sy + r, fill=color, outline="")
+                elif len(seg) >= 2:
+                    flat: list[float] = []
+                    for p in seg:
+                        flat.extend(self._world_to_2d(p[0], p[1]))
+                    c.create_line(*flat, fill=color, width=width)
 
         if self.crop_rect:
             rx0, ry0, rx1, ry1 = self.crop_rect
@@ -1421,6 +2190,7 @@ class TopoModelerApp(tk.Tk):
     def _on_2d_press(self, event) -> None:
         mode = self.tool_mode.get()
         self._drag_origin = (event.x, event.y)
+        self._drag_moved = False
         if mode == "crop":
             if self._rubber_rect_id:
                 self.canvas_2d.delete(self._rubber_rect_id)
@@ -1428,8 +2198,9 @@ class TopoModelerApp(tk.Tk):
                 event.x, event.y, event.x, event.y, outline="#ff595e", width=2.0, dash=(5, 3)
             )
         elif mode == "select":
-            # Clique simples: encontra curva mais próxima
-            self._pick_curve_at(event.x, event.y, additive=bool(event.state & 0x0004))
+            if self._rubber_rect_id:
+                self.canvas_2d.delete(self._rubber_rect_id)
+                self._rubber_rect_id = None
 
     def _on_2d_drag(self, event) -> None:
         if self._drag_origin is None:
@@ -1442,11 +2213,22 @@ class TopoModelerApp(tk.Tk):
             self._draw_2d()
         elif mode == "crop" and self._rubber_rect_id:
             self.canvas_2d.coords(self._rubber_rect_id, self._drag_origin[0], self._drag_origin[1], event.x, event.y)
+        elif mode == "select":
+            if not self._drag_moved and (abs(event.x - self._drag_origin[0]) > 6 or abs(event.y - self._drag_origin[1]) > 6):
+                self._drag_moved = True
+                self._rubber_rect_id = self.canvas_2d.create_rectangle(
+                    self._drag_origin[0], self._drag_origin[1], event.x, event.y,
+                    outline="#38bdf8", width=1.6, dash=(4, 3),
+                )
+            elif self._rubber_rect_id:
+                self.canvas_2d.coords(self._rubber_rect_id, self._drag_origin[0], self._drag_origin[1], event.x, event.y)
 
     def _on_2d_release(self, event) -> None:
         if self._drag_origin is None:
             return
-        if self.tool_mode.get() == "crop" and self._rubber_rect_id:
+        mode = self.tool_mode.get()
+        additive = bool(event.state & 0x0004)
+        if mode == "crop" and self._rubber_rect_id:
             x0, y0 = self._screen_to_world_2d(self._drag_origin[0], self._drag_origin[1])
             x1, y1 = self._screen_to_world_2d(event.x, event.y)
             self.canvas_2d.delete(self._rubber_rect_id)
@@ -1454,34 +2236,72 @@ class TopoModelerApp(tk.Tk):
             if abs(event.x - self._drag_origin[0]) > 10 and abs(event.y - self._drag_origin[1]) > 10:
                 self.apply_crop_rect(x0, y0, x1, y1)
                 self.tool_mode.set("select")
+        elif mode == "select":
+            if self._rubber_rect_id:
+                x0, y0 = self._screen_to_world_2d(self._drag_origin[0], self._drag_origin[1])
+                x1, y1 = self._screen_to_world_2d(event.x, event.y)
+                self.canvas_2d.delete(self._rubber_rect_id)
+                self._rubber_rect_id = None
+                self._select_curves_in_box(x0, y0, x1, y1, additive=additive)
+            else:
+                self._pick_curve_at(event.x, event.y, additive=additive)
         self._drag_origin = None
+        self._drag_moved = False
 
-    def _pick_curve_at(self, sx: float, sy: float, additive: bool = False) -> None:
-        best_cid: int | None = None
-        best_d = 12.0  # pixels
+    def _select_curves_in_box(self, x0: float, y0: float, x1: float, y1: float, additive: bool = False) -> None:
+        bx0, bx1 = min(x0, x1), max(x0, x1)
+        by0, by1 = min(y0, y1), max(y0, y1)
+        if not additive:
+            self.selected_cids.clear()
+        added = 0
         for curve in self.curves:
             if curve.clipped_out or not curve.visible:
                 continue
             cat = self.categories.get(curve.category)
             if cat and not cat.visible:
                 continue
-            pts_2d = [self._world_to_2d(p[0], p[1]) for p in curve.points]
-            if len(pts_2d) == 1:
-                d = math.hypot(pts_2d[0][0] - sx, pts_2d[0][1] - sy)
-                if d < best_d:
-                    best_d = d
-                    best_cid = curve.cid
-            else:
-                for i in range(len(pts_2d) - 1):
-                    ax, ay = pts_2d[i]
-                    bx, by = pts_2d[i + 1]
-                    vx, vy = bx - ax, by - ay
-                    seg = vx * vx + vy * vy
-                    t = max(0.0, min(1.0, ((sx - ax) * vx + (sy - ay) * vy) / seg)) if seg > 1e-6 else 0.0
-                    d = math.hypot(ax + t * vx - sx, ay + t * vy - sy)
+            if any(bx0 <= p[0] <= bx1 and by0 <= p[1] <= by1 for p in curve.points):
+                self.selected_cids.add(curve.cid)
+                added += 1
+        self._draw_2d()
+        self.var_status.set(f"Seleção em caixa: {len(self.selected_cids)} curva(s) selecionada(s).")
+
+    def _pick_curve_at(self, sx: float, sy: float, additive: bool = False) -> None:
+        best_cid: int | None = None
+        best_d = 12.0  # pixels
+        # Pré-filtro rápido em coordenadas de mundo
+        wx_m, wy_m = self._screen_to_world_2d(sx - best_d, sy + best_d)
+        wx_p, wy_p = self._screen_to_world_2d(sx + best_d, sy - best_d)
+        q_x0, q_x1 = min(wx_m, wx_p), max(wx_m, wx_p)
+        q_y0, q_y1 = min(wy_m, wy_p), max(wy_m, wy_p)
+
+        for curve in self.curves:
+            if curve.clipped_out or not curve.visible or not curve.points:
+                continue
+            cat = self.categories.get(curve.category)
+            if cat and not cat.visible:
+                continue
+            cx0, cy0, cx1, cy1 = curve.bbox_2d
+            if cx1 < q_x0 or cx0 > q_x1 or cy1 < q_y0 or cy0 > q_y1:
+                continue
+            for seg in curve.active_segments():
+                pts_2d = [self._world_to_2d(p[0], p[1]) for p in seg]
+                if len(pts_2d) == 1:
+                    d = math.hypot(pts_2d[0][0] - sx, pts_2d[0][1] - sy)
                     if d < best_d:
                         best_d = d
                         best_cid = curve.cid
+                else:
+                    for i in range(len(pts_2d) - 1):
+                        ax, ay = pts_2d[i]
+                        bx, by = pts_2d[i + 1]
+                        vx, vy = bx - ax, by - ay
+                        seg_sq = vx * vx + vy * vy
+                        t = max(0.0, min(1.0, ((sx - ax) * vx + (sy - ay) * vy) / seg_sq)) if seg_sq > 1e-6 else 0.0
+                        d = math.hypot(ax + t * vx - sx, ay + t * vy - sy)
+                        if d < best_d:
+                            best_d = d
+                            best_cid = curve.cid
 
         if not additive:
             self.selected_cids.clear()
@@ -1573,22 +2393,63 @@ class TopoModelerApp(tk.Tk):
             pz = ry * spit + rz * cpit
             return w * 0.5 + rx * scale, h * 0.5 - pz * scale, py
 
-        # 1. Malhas 3D trianguladas (se geradas)
+        # 1. Malhas 3D trianguladas (se geradas) com sombreamento Lambertiano
         if self._show_tin_3d.get() and self.generated_meshes:
             ox, oy = self.last_xy_offset
-            faces: list[tuple[float, list[float], str]] = []
+            use_z_3d = bool(self._color_by_z_3d.get())
+            mesh_zs = [p[2] for m in self.generated_meshes for p in m.vertices]
+            mz_min = min(mesh_zs, default=0.0)
+            mz_span = max(max(mesh_zs, default=1.0) - mz_min, 1e-6)
+            lx, ly, lz = 0.42, -0.52, 0.74
+            faces: list[tuple[float, list[float], str, str]] = []
+
             for m in self.generated_meshes:
                 for a, b, d in m.triangles:
                     pa = m.vertices[a]
                     pb = m.vertices[b]
                     pd = m.vertices[d]
+                    # Normal do triângulo para sombreamento de relevo
+                    ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], (pb[2] - pa[2]) * exag
+                    vx, vy, vz = pd[0] - pa[0], pd[1] - pa[1], (pd[2] - pa[2]) * exag
+                    nx = uy * vz - uz * vy
+                    ny = uz * vx - ux * vz
+                    nz = ux * vy - uy * vx
+                    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if nlen > 1e-9:
+                        if nz < 0:
+                            nx, ny, nz = -nx, -ny, -nz
+                        ndotl = max(0.0, (nx * lx + ny * ly + nz * lz) / nlen)
+                        shade = 0.45 + 0.65 * ndotl
+                    else:
+                        shade = 0.65
+
+                    if use_z_3d:
+                        z_avg = (pa[2] + pb[2] + pd[2]) / 3.0
+                        base_col = _hypsometric_color((z_avg - mz_min) / mz_span)
+                    else:
+                        base_col = m.color
+                    fill_col = _shade_hex_color(base_col, shade)
+                    edge_col = _shade_hex_color(base_col, max(0.35, shade * 0.75))
+
                     x1, y1, dep1 = proj(pa[0] + ox, pa[1] + oy, pa[2] * exag)
                     x2, y2, dep2 = proj(pb[0] + ox, pb[1] + oy, pb[2] * exag)
                     x3, y3, dep3 = proj(pd[0] + ox, pd[1] + oy, pd[2] * exag)
-                    faces.append(((dep1 + dep2 + dep3) / 3.0, [x1, y1, x2, y2, x3, y3], m.color))
+                    faces.append(((dep1 + dep2 + dep3) / 3.0, [x1, y1, x2, y2, x3, y3], fill_col, edge_col))
+
             faces.sort(key=lambda item: item[0], reverse=True)
-            for _dep, coords, col in faces:
-                c.create_polygon(*coords, fill="#1f2937", outline=col, width=1.0)
+            for _dep, coords, fill_col, edge_col in faces:
+                c.create_polygon(*coords, fill=fill_col, outline=edge_col, width=0.6)
+
+            # Contorno externo (côncavo ou convexo) em destaque
+            for m in self.generated_meshes:
+                if len(m.hull_2d) >= 3:
+                    hflat: list[float] = []
+                    for hx, hy in m.hull_2d:
+                        nearest = min(m.vertices, key=lambda p: (p[0] - hx) ** 2 + (p[1] - hy) ** 2)
+                        sx, sy, _ = proj(hx + ox, hy + oy, nearest[2] * exag)
+                        hflat.extend((sx, sy))
+                    hflat.extend((hflat[0], hflat[1]))
+                    c.create_line(*hflat, fill="#ffffff", width=1.6, dash=(4, 2))
 
         # 2. Curvas de nível 3D
         if self._show_curves_3d.get():
@@ -1598,15 +2459,16 @@ class TopoModelerApp(tk.Tk):
                 is_master = cv.cid == self.master_cid
                 col = "#ffd166" if is_master else (cat.color if cat else "#2ec4b6")
                 wd = 2.8 if is_master else 1.2
-                if len(cv.points) == 1:
-                    sx, sy, _ = proj(cv.points[0][0], cv.points[0][1], (cv.points[0][2] + z_shift) * exag)
-                    c.create_oval(sx - 2, sy - 2, sx + 2, sy + 2, fill=col, outline="")
-                else:
-                    flat: list[float] = []
-                    for p in cv.points:
-                        sx, sy, _ = proj(p[0], p[1], (p[2] + z_shift) * exag)
-                        flat.extend((sx, sy))
-                    c.create_line(*flat, fill=col, width=wd)
+                for seg in cv.active_segments():
+                    if len(seg) == 1:
+                        sx, sy, _ = proj(seg[0][0], seg[0][1], (seg[0][2] + z_shift) * exag)
+                        c.create_oval(sx - 2, sy - 2, sx + 2, sy + 2, fill=col, outline="")
+                    elif len(seg) >= 2:
+                        flat: list[float] = []
+                        for p in seg:
+                            sx, sy, _ = proj(p[0], p[1], (p[2] + z_shift) * exag)
+                            flat.extend((sx, sy))
+                        c.create_line(*flat, fill=col, width=wd)
 
     # -----------------------------------------------------------------------
     # Passo 7: Gerar Terreno 3D e Exportar para Archicad
@@ -1618,11 +2480,20 @@ class TopoModelerApp(tk.Tk):
             return False
         self.var_status.set("Gerando malha 3D (TIN) por categoria...")
         self.update_idletasks()
+        hull_map = {
+            "Côncavo (Auto)": "concave",
+            "Côncavo (Justo)": "concave_tight",
+            "Fecho Convexo": "convex",
+        }
+        hull_mode = hull_map.get(self.var_hull_mode.get(), "concave")
+        max_pts = int(self.var_max_tin_pts.get() or 1500)
         meshes, xy_off = build_meshes_3d(
             curves=self.curves,
             categories=self.categories,
             master_z=self.master_z,
             center_xy=bool(self.var_center_xy.get()),
+            max_tin_pts=max_pts,
+            hull_mode=hull_mode,
         )
         if not meshes:
             messagebox.showwarning("Nada para gerar", "Nenhuma curva visível para gerar o terreno 3D.")
@@ -1634,7 +2505,7 @@ class TopoModelerApp(tk.Tk):
         self.notebook.select(1)
         self._draw_3d()
         self.var_status.set(
-            f"Terreno 3D gerado: {len(meshes)} categoria(s), {tot_v} vértices, {tot_t} triângulos "
+            f"Terreno 3D gerado ({self.var_hull_mode.get()}): {len(meshes)} categoria(s), {tot_v} vértices, {tot_t} triângulos "
             f"(offset XY: {-xy_off[0]:.2f}, {-xy_off[1]:.2f} m)."
         )
         return True
@@ -1655,6 +2526,8 @@ class TopoModelerApp(tk.Tk):
                 "Você também pode usar os botões 'Exportar .OBJ', '.TXT (XYZ)' ou '.DXF 3D'.",
             )
             return
+        sub_mode = "polylines" if "Curvas" in self.var_subline_mode.get() else "points"
+        skirt_type = self.var_skirt_type.get() or "SolidBodyWithSkirt"
         self.var_status.set(f"Enviando {len(self.generated_meshes)} malha(s) para o Archicad (porta {port})...")
 
         def done(_res, err):
@@ -1669,7 +2542,148 @@ class TopoModelerApp(tk.Tk):
             )
             self.var_status.set("Terreno 3D enviado ao Archicad via Tapir com sucesso!")
 
-        self._run_bg(lambda: send_meshes_to_archicad_tapir(self.generated_meshes, port=port), done)
+        self._run_bg(
+            lambda: send_meshes_to_archicad_tapir(
+                self.generated_meshes,
+                port=port,
+                subline_mode=sub_mode,
+                skirt_type=skirt_type,
+            ),
+            done,
+        )
+
+    def save_session(self) -> None:
+        if not self.source_file:
+            messagebox.showinfo("Sem projeto", "Abra um DWG ou DXF antes de salvar a sessão.")
+            return
+        out = filedialog.asksaveasfilename(
+            title="Salvar Sessão de Topografia (.json)",
+            defaultextension=".json",
+            initialfile=f"{self.source_file.stem}_sessao.json",
+            filetypes=[("Sessão JSON", "*.json")],
+        )
+        if not out:
+            return
+        payload = {
+            "source_file": str(self.source_file),
+            "unit": self.var_unit.get(),
+            "include_text": bool(self.var_include_text.get()),
+            "master_cid": self.master_cid,
+            "master_z": self.master_z,
+            "crop_rect": list(self.crop_rect) if self.crop_rect else None,
+            "center_xy": bool(self.var_center_xy.get()),
+            "max_tin_pts": int(self.var_max_tin_pts.get()),
+            "hull_mode": self.var_hull_mode.get(),
+            "subline_mode": self.var_subline_mode.get(),
+            "skirt_type": self.var_skirt_type.get(),
+            "categories": {
+                name: {
+                    "color": c.color,
+                    "z_offset": c.z_offset,
+                    "visible": c.visible,
+                    "include_in_mesh": c.include_in_mesh,
+                }
+                for name, c in self.categories.items()
+            },
+            "curve_overrides": {
+                str(cv.cid): {"visible": cv.visible, "category": cv.category}
+                for cv in self.curves
+                if not cv.visible or cv.category != "Terreno Principal"
+            },
+        }
+        Path(out).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.var_status.set(f"Sessão salva em: {out}")
+
+    def load_session(self) -> None:
+        filepath = filedialog.askopenfilename(
+            title="Abrir Sessão de Topografia (.json)",
+            filetypes=[("Sessão JSON", "*.json")],
+        )
+        if not filepath:
+            return
+        try:
+            data = json.loads(Path(filepath).read_text(encoding="utf-8"))
+        except Exception as exc:
+            messagebox.showerror("Erro ao ler sessão", str(exc))
+            return
+
+        src = Path(data.get("source_file", ""))
+        if not src.is_file():
+            messagebox.showerror("Arquivo não encontrado", f"Arquivo DWG/DXF original não encontrado:\n{src}")
+            return
+
+        self.source_file = src
+        self.var_unit.set(data.get("unit", "Metros (m)"))
+        self.var_include_text.set(bool(data.get("include_text", False)))
+        self.var_center_xy.set(bool(data.get("center_xy", True)))
+        self.var_max_tin_pts.set(int(data.get("max_tin_pts", 1500)))
+        self.var_hull_mode.set(data.get("hull_mode", "Côncavo (Auto)"))
+        self.var_subline_mode.set(data.get("subline_mode", "Pontos cotados (seguro)"))
+        self.var_skirt_type.set(data.get("skirt_type", "SolidBodyWithSkirt"))
+
+        scale = UNIT_SCALES.get(self.var_unit.get(), 1.0)
+        self.var_status.set(f"Restaurando sessão para {src.name}...")
+
+        def task():
+            dxf_to_load = src
+            if src.suffix.lower() == ".dwg":
+                dxf_to_load, _ = convert_dwg_to_dxf(src, self.oda_custom_path)
+            curves, _, _ = load_curves_from_dxf(
+                dxf_to_load,
+                scale_to_m=scale,
+                include_text_points=bool(self.var_include_text.get()),
+                only_active_layers=bool(self.var_only_active_layers.get()),
+            )
+            return dxf_to_load, curves
+
+        def done(res, err):
+            if err:
+                messagebox.showerror("Erro ao restaurar sessão", str(err))
+                return
+            dxf_path, curves = res
+            self.loaded_dxf = dxf_path
+            self.curves = curves
+            self.selected_cids.clear()
+            self.generated_meshes = []
+
+            cats_raw = data.get("categories", {})
+            if cats_raw:
+                self.categories = {
+                    name: Category(
+                        name=name,
+                        color=cfg.get("color", "#2ec4b6"),
+                        z_offset=float(cfg.get("z_offset", 0.0)),
+                        visible=bool(cfg.get("visible", True)),
+                        include_in_mesh=bool(cfg.get("include_in_mesh", name not in ("Divisa / Lote", "Vegetação"))),
+                    )
+                    for name, cfg in cats_raw.items()
+                }
+            for cid_str, ov in data.get("curve_overrides", {}).items():
+                cid = int(cid_str)
+                if 0 <= cid < len(self.curves):
+                    self.curves[cid].visible = bool(ov.get("visible", True))
+                    self.curves[cid].category = ov.get("category", "Terreno Principal")
+
+            self.master_cid = data.get("master_cid")
+            self.master_z = float(data.get("master_z", 0.0))
+            if self.master_cid is not None and 0 <= self.master_cid < len(self.curves):
+                mc = self.curves[self.master_cid]
+                self.var_master_info.set(f"Curva Mestre #{mc.cid} ({mc.layer}): Z orig = {self.master_z:.2f} m → Nível 0,00 m")
+            else:
+                self.var_master_info.set(f"Referência: Z orig = {self.master_z:.2f} m → Nível 0,00 m")
+
+            cr = data.get("crop_rect")
+            if cr and len(cr) == 4:
+                self.apply_crop_rect(cr[0], cr[1], cr[2], cr[3])
+            else:
+                self._compute_world_bounds()
+                self._reset_view_2d()
+                self._refresh_category_tree()
+                self._refresh_layer_tree()
+                self._draw_3d()
+            self.var_status.set(f"Sessão restaurada: {src.name} ({len(curves)} curvas).")
+
+        self._run_bg(task, done)
 
     def do_export_obj(self) -> None:
         if not self._ensure_generated():
